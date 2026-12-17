@@ -10,18 +10,26 @@ using Application = System.Windows.Application;
 
 namespace TarnishedTool.Utilities
 {
-    public class FreeCamInputController(IMemoryService memoryService) : NativeWindow
+    public class FreeCamInputController : NativeWindow
     {
         private const int WmInput = 0x00FF;
         private const int RidInput = 0x10000003;
         private const int RimTypeMouse = 0;
         private const int RidevInputsink = 0x00000100;
 
+        private const int WhKeyboardLl = 13;
+        private const int WmKeydown = 0x0100;
+        private const int WmKeyup = 0x0101;
+        private const int WmSyskeydown = 0x0104;
+        private const int WmSyskeyup = 0x0105;
+
         private const float BaseSpeed = 7f;
         private const float FastSpeed = 20f;
         private const float MouseSensitivity = 0.0025f;
         private const float TiltSpeed = 1.5f;
         private const float PitchLimit = 1.55f;
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RawInputDevice
@@ -60,25 +68,58 @@ namespace TarnishedTool.Utilities
             public RawMouse Mouse;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KbdLlHookStruct
+        {
+            public uint VkCode;
+            public uint ScanCode;
+            public uint Flags;
+            public uint Time;
+            public IntPtr DwExtraInfo;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool RegisterRawInputDevices(RawInputDevice[] pRawInputDevices, uint uiNumDevices, uint cbSize);
 
         [DllImport("user32.dll")]
         private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        private readonly IMemoryService _memoryService;
+        private readonly LowLevelKeyboardProc _kbProc;
+        private readonly bool[] _pressedKeys = new bool[256];
+        private IntPtr _kbHook = IntPtr.Zero;
+
         private int _accumDx;
         private int _accumDy;
         private bool _rawInputRegistered;
         private volatile bool _running;
+        private volatile bool _swallowKeys;
         private Thread _thread;
+
+        public FreeCamInputController(IMemoryService memoryService)
+        {
+            _memoryService = memoryService;
+            _kbProc = KeyboardHookCallback;
+        }
 
         public void Start()
         {
             if (_running) return;
             EnsureRawInputRegistered();
+            ClearPressedKeys();
             Interlocked.Exchange(ref _accumDx, 0);
             Interlocked.Exchange(ref _accumDy, 0);
             _running = true;
+            InstallKeyboardHook();
             _thread = new Thread(UpdateLoop) { IsBackground = true };
             _thread.Start();
         }
@@ -86,7 +127,82 @@ namespace TarnishedTool.Utilities
         public void Stop()
         {
             _running = false;
+            _swallowKeys = false;
             _thread = null;
+            UninstallKeyboardHook();
+            ClearPressedKeys();
+        }
+
+        private void ClearPressedKeys() => Array.Clear(_pressedKeys, 0, _pressedKeys.Length);
+
+        private void InstallKeyboardHook()
+        {
+            Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_running || _kbHook != IntPtr.Zero) return;
+                _kbHook = SetWindowsHookEx(WhKeyboardLl, _kbProc, IntPtr.Zero, 0);
+            }));
+        }
+
+        private void UninstallKeyboardHook()
+        {
+            Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_kbHook == IntPtr.Zero) return;
+                UnhookWindowsHookEx(_kbHook);
+                _kbHook = IntPtr.Zero;
+            }));
+        }
+
+        private static int NormalizeVk(int vk) => vk switch
+        {
+            0xA0 or 0xA1 => 0x10,
+            0xA2 or 0xA3 => 0x11,
+            0xA4 or 0xA5 => 0x12,
+            _ => vk
+        };
+
+        private static bool IsFreeCamKey(int vk)
+        {
+            var cfg = SettingsManager.Default;
+            return vk == cfg.FreeCamForwardKey ||
+                   vk == cfg.FreeCamBackwardKey ||
+                   vk == cfg.FreeCamLeftKey ||
+                   vk == cfg.FreeCamRightKey ||
+                   vk == cfg.FreeCamUpKey ||
+                   vk == cfg.FreeCamDownKey ||
+                   vk == cfg.FreeCamFastKey ||
+                   vk == cfg.FreeCamTiltLeftKey ||
+                   vk == cfg.FreeCamTiltRightKey ||
+                   vk == cfg.FreeCamResetTiltKey;
+        }
+
+        private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _running)
+            {
+                int msg = wParam.ToInt32();
+                bool isDown = msg == WmKeydown || msg == WmSyskeydown;
+                bool isUp = msg == WmKeyup || msg == WmSyskeyup;
+
+                if (isDown || isUp)
+                {
+                    var kb = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
+                    int vk = NormalizeVk((int)kb.VkCode);
+                    if (vk > 0 && vk < 256 && IsFreeCamKey(vk))
+                    {
+                        if (_swallowKeys)
+                        {
+                            _pressedKeys[vk] = isDown;
+                            return (IntPtr)1;
+                        }
+                        if (isUp)
+                            _pressedKeys[vk] = false;
+                    }
+                }
+            }
+
+            return CallNextHookEx(_kbHook, nCode, wParam, lParam);
         }
 
         private void EnsureRawInputRegistered()
@@ -143,11 +259,16 @@ namespace TarnishedTool.Utilities
             base.WndProc(ref m);
         }
 
-        private static bool IsKeyDown(int vk) => vk > 0 && (User32.GetAsyncKeyState(vk) & 0x8000) != 0;
+        private bool IsKeyDown(int vk)
+        {
+            if (vk <= 0 || vk >= 256) return false;
+            if (_kbHook != IntPtr.Zero) return _pressedKeys[vk];
+            return (User32.GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
 
         private bool IsGameForeground()
         {
-            var proc = memoryService.TargetProcess;
+            var proc = _memoryService.TargetProcess;
             if (proc == null || proc.HasExited) return false;
             User32.GetWindowThreadProcessId(User32.GetForegroundWindow(), out var fgPid);
             return fgPid == (uint)proc.Id;
@@ -170,29 +291,35 @@ namespace TarnishedTool.Utilities
                 var dx = Interlocked.Exchange(ref _accumDx, 0);
                 var dy = Interlocked.Exchange(ref _accumDy, 0);
 
-                if (!memoryService.IsAttached || !IsGameForeground())
+                if (!_memoryService.IsAttached || !IsGameForeground())
                 {
+                    _swallowKeys = false;
+                    if (wasActive) ClearPressedKeys();
                     wasActive = false;
                     Thread.Sleep(16);
                     continue;
                 }
 
-                var gameRend = memoryService.FollowPointers(FieldArea.Base, [FieldArea.GameRend], true);
-                if (gameRend == 0 || memoryService.Read<byte>(gameRend + FieldArea.CamMode) != 1)
+                var gameRend = _memoryService.FollowPointers(FieldArea.Base, [FieldArea.GameRend], true);
+                if (gameRend == 0 || _memoryService.Read<byte>(gameRend + FieldArea.CamMode) != 1)
                 {
+                    _swallowKeys = false;
+                    if (wasActive) ClearPressedKeys();
                     wasActive = false;
                     Thread.Sleep(16);
                     continue;
                 }
 
-                var dbgCam = memoryService.Read<nint>(gameRend + FieldArea.CSDebugCam);
+                _swallowKeys = true;
+
+                var dbgCam = _memoryService.Read<nint>(gameRend + FieldArea.CSDebugCam);
                 if (dbgCam == 0)
                 {
                     Thread.Sleep(16);
                     continue;
                 }
 
-                var mat = memoryService.ReadBytes(dbgCam + 0x10, 0x40);
+                var mat = _memoryService.ReadBytes(dbgCam + 0x10, 0x40);
                 if (mat == null || mat.Length < 0x40)
                 {
                     Thread.Sleep(16);
@@ -291,7 +418,7 @@ namespace TarnishedTool.Utilities
                     Array.Copy(BitConverter.GetBytes(pz), 0, outMat, 56, 4);
                     Array.Copy(BitConverter.GetBytes(1f), 0, outMat, 60, 4);
 
-                    memoryService.WriteBytes(dbgCam + 0x10, outMat);
+                    _memoryService.WriteBytes(dbgCam + 0x10, outMat);
                 }
 
                 Thread.Sleep(8);
